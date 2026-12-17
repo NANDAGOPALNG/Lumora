@@ -1,4 +1,4 @@
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings
 from typing import List, Optional
 from enum import Enum
@@ -79,6 +79,21 @@ class Settings(BaseSettings):
     gemini_api_key: Optional[str] = None
     gemini_model_name: str = "gemini-3.6-flash"
 
+    # Slack OAuth connector (all optional; the Slack feature is simply
+    # unavailable until the four SLACK_* credentials below are all set).
+    # Secrets use SecretStr so they never appear in a repr, log line or
+    # settings validation error.
+    slack_client_id: Optional[str] = None
+    slack_client_secret: Optional[SecretStr] = None
+    slack_redirect_uri: Optional[str] = None
+    # URL-safe base64 of 32 random bytes (AES-256-GCM key) used to encrypt
+    # stored Slack tokens. Never hardcode; never reuse another secret.
+    slack_token_encryption_key: Optional[SecretStr] = None
+    slack_bot_scopes: str = "channels:read,channels:history"
+    # Where the Slack callback sends the browser afterwards. Defaults to the
+    # first CORS origin (the deployed frontend).
+    frontend_base_url: Optional[str] = None
+
     # CORS: comma-separated list of allowed browser origins (e.g. the
     # Next.js frontend). Empty in production unless explicitly set.
     cors_origins: str = _DEFAULT_CORS_ORIGINS
@@ -136,7 +151,58 @@ class Settings(BaseSettings):
                 )
             if "*" in self.cors_origin_list or not self.cors_origin_list:
                 raise ValueError("CORS_ORIGINS must list explicit origins in production, not '*'")
+        self._validate_slack_settings()
         return self
+
+    def _validate_slack_settings(self) -> None:
+        """Slack is optional, but a half-configured or malformed setup fails
+        at startup. Messages name variables only, never values."""
+        required = {
+            "SLACK_CLIENT_ID": self.slack_client_id,
+            "SLACK_CLIENT_SECRET": self.slack_client_secret,
+            "SLACK_REDIRECT_URI": self.slack_redirect_uri,
+            "SLACK_TOKEN_ENCRYPTION_KEY": self.slack_token_encryption_key,
+        }
+        provided = [name for name, value in required.items() if value]
+        if not provided:
+            return
+        missing = [name for name, value in required.items() if not value]
+        if missing:
+            raise ValueError(
+                "Slack is partially configured; also set: " + ", ".join(missing)
+            )
+
+        # Imported here to keep settings importable without the crypto module's deps.
+        from app.security.token_crypto import CredentialCryptoError, TokenCipher
+
+        try:
+            TokenCipher.from_encoded(self.slack_token_encryption_key.get_secret_value())
+        except CredentialCryptoError:
+            raise ValueError(
+                "SLACK_TOKEN_ENCRYPTION_KEY must be URL-safe base64 of exactly 32 bytes"
+            ) from None
+        if self.environment == Environment.PRODUCTION and not self.slack_redirect_uri.startswith(
+            "https://"
+        ):
+            raise ValueError("SLACK_REDIRECT_URI must use https:// in production")
+
+    @property
+    def slack_configured(self) -> bool:
+        return all(
+            (
+                self.slack_client_id,
+                self.slack_client_secret,
+                self.slack_redirect_uri,
+                self.slack_token_encryption_key,
+            )
+        )
+
+    @property
+    def frontend_redirect_base(self) -> str:
+        base = self.frontend_base_url or (
+            self.cors_origin_list[0] if self.cors_origin_list else "http://localhost:3000"
+        )
+        return base.rstrip("/")
 
     @property
     def cors_origin_list(self) -> List[str]:

@@ -204,3 +204,28 @@ export interface DashboardSummaryResponse {
   stats: DashboardStats;
   recent_activity: DashboardActivity[];
 }
+
+// ---------------------------------------------------------------------------
+// Slack connector (OAuth). The backend returns only safe metadata: never a token.
+// ---------------------------------------------------------------------------
+
+export interface SlackAuthorizeResponse {
+  /** Slack's consent page. The browser is sent there; it carries a single-use state. */
+  authorization_url: string;
+  expires_in: number;
+}
+
+export interface SlackStatusResponse {
+  connected: boolean;
+  connector_id: Uuid | null;
+  team_id: string | null;
+  team_name: string | null;
+  scopes: string[];
+  connected_at: IsoDateTime | null;
+}
+
+export interface SlackDisconnectResponse {
+  disconnected: boolean;
+  /** False when Slack couldn't be reached to revoke; the stored credentials are removed regardless. */
+  token_revoked: boolean;
+}

@@ -206,6 +206,11 @@ async def delete_connector(
         await connector_service.delete_connector(connector_id, current_user.id)
     except ConnectorNotFoundError:
         raise _connector_not_found()
+    except ConnectorTypeMismatchError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "USE_SLACK_DISCONNECT", "message": str(exc)},
+        )
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

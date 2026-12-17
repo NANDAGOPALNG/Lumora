@@ -167,6 +167,12 @@ export function createFakeBackend(options: {
     connectGate: null as null | (() => Promise<void>),
     /** Held before a sync finishes, so tests can observe the in-flight state. */
     syncGate: null as null | (() => Promise<void>),
+    /** Slack connection per workspace id; absent = not connected. */
+    slack: {} as Record<string, { connector_id: string; team_id: string; team_name: string; scopes: string[]; connected_at: string }>,
+    /** Held before a Slack disconnect finishes, so tests can observe the in-flight state. */
+    slackDisconnectGate: null as null | (() => Promise<void>),
+    /** What a Slack disconnect reports for token revocation. */
+    slackTokenRevoked: true,
     nextConnectorId: 6500,
     nextConversationId: 8500,
     nextMessageId: 20000,
@@ -226,6 +232,37 @@ export function createFakeBackend(options: {
         state.documents = state.documents.filter((d) => d.workspace_id !== id);
         return json(200, { message: "Workspace deleted successfully" });
       }
+    }
+
+    // ---- slack (OAuth foundation; no tokens ever appear here) ----
+    if (call.path === "/api/v1/connectors/slack/status" && call.method === "GET") {
+      const workspaceId = call.query.get("workspace_id") ?? "";
+      if (!ownsWorkspace(workspaceId)) return apiError(404, "WORKSPACE_NOT_FOUND", "Workspace not found");
+      const connection = state.slack[workspaceId];
+      return json(
+        200,
+        connection
+          ? { connected: true, ...connection }
+          : { connected: false, connector_id: null, team_id: null, team_name: null, scopes: [], connected_at: null },
+      );
+    }
+    if (call.path === "/api/v1/connectors/slack/authorize" && call.method === "POST") {
+      const workspaceId = String((call.body as { workspace_id?: unknown })?.workspace_id ?? "");
+      if (!ownsWorkspace(workspaceId)) return apiError(404, "WORKSPACE_NOT_FOUND", "Workspace not found");
+      return json(200, {
+        authorization_url: `https://slack.com/oauth/v2/authorize?client_id=1.2&scope=channels%3Aread&state=fake-state-${workspaceId}`,
+        expires_in: 600,
+      });
+    }
+    const slackDisconnect = call.path.match(/^\/api\/v1\/connectors\/slack\/([^/]+)$/);
+    if (slackDisconnect && call.method === "DELETE") {
+      const entry = Object.entries(state.slack).find(
+        ([workspaceId, c]) => c.connector_id === slackDisconnect[1] && ownsWorkspace(workspaceId),
+      );
+      if (!entry) return apiError(404, "CONNECTOR_NOT_FOUND", "Connector not found");
+      if (state.slackDisconnectGate) await state.slackDisconnectGate();
+      delete state.slack[entry[0]];
+      return json(200, { disconnected: true, token_revoked: state.slackTokenRevoked });
     }
 
     // ---- documents ----
