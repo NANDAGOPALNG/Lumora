@@ -17,6 +17,7 @@ import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/shared/empty-state";
 import { DisconnectSlackDialog } from "@/components/integrations/disconnect-slack-dialog";
+import { SlackChannelsDialog } from "@/components/integrations/slack-channels-dialog";
 
 function describeConnectError(error: unknown): string {
   if (error instanceof ApiError && error.code === "SLACK_NOT_CONFIGURED") {
@@ -39,6 +40,7 @@ export function SlackIntegrationCard({ initialResult = null }: { initialResult?:
   const [workspaceChoice, setWorkspaceChoice] = useState<string | null>(initialResult?.workspaceId ?? null);
   const [result, setResult] = useState<SlackCallbackResult | null>(initialResult);
   const [disconnectOpen, setDisconnectOpen] = useState(false);
+  const [channelsOpen, setChannelsOpen] = useState(false);
 
   const workspaceId =
     (workspaceChoice && workspaces.some((w) => w.id === workspaceChoice) ? workspaceChoice : null) ??
@@ -129,21 +131,45 @@ export function SlackIntegrationCard({ initialResult = null }: { initialResult?:
   } else if (!status) {
     body = <Skeleton className="h-16 w-full rounded-xl" role="status" aria-label="Loading Slack connection status" />;
   } else if (status.connected && status.connector_id) {
+    const selected = status.selected_channel_count;
+    const needsReauth = status.missing_scopes.length > 0;
     body = (
-      <div className="flex flex-col gap-3 rounded-xl border px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0 space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <p className="truncate text-sm font-medium">{status.team_name}</p>
-            <Badge variant="outline">Connected</Badge>
+      <div className="space-y-3">
+        <div className="flex flex-col gap-3 rounded-xl border px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="truncate text-sm font-medium">{status.team_name}</p>
+              <Badge variant="outline">Connected</Badge>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Connected to {workspaceName}
+              {status.connected_at ? ` · ${formatDateTime(status.connected_at)}` : ""}
+            </p>
+            <p className="text-xs text-muted-foreground">
+              {selected === 0
+                ? "No channels selected yet"
+                : `${selected} ${selected === 1 ? "channel" : "channels"} selected`}
+            </p>
           </div>
-          <p className="text-xs text-muted-foreground">
-            Connected to {workspaceName}
-            {status.connected_at ? ` · ${formatDateTime(status.connected_at)}` : ""}
-          </p>
+          <div className="flex shrink-0 flex-wrap gap-2">
+            <Button onClick={() => setChannelsOpen(true)}>Manage channels</Button>
+            <Button variant="outline" onClick={() => setDisconnectOpen(true)}>
+              Disconnect
+            </Button>
+          </div>
         </div>
-        <Button variant="outline" onClick={() => setDisconnectOpen(true)}>
-          Disconnect
-        </Button>
+        {needsReauth && (
+          <div className="flex flex-col gap-2 rounded-lg border px-3.5 py-3 text-sm sm:flex-row sm:items-center sm:justify-between">
+            <p>
+              {status.missing_scopes.includes("channels:read")
+                ? "Lumora needs more Slack permissions to list channels."
+                : "Lumora can’t discover private channels yet. Reauthorize Slack to enable it."}
+            </p>
+            <Button variant="outline" size="sm" onClick={() => void startConnect()} loading={connect.isPending}>
+              Reauthorize Slack
+            </Button>
+          </div>
+        )}
       </div>
     );
   } else {
@@ -170,11 +196,12 @@ export function SlackIntegrationCard({ initialResult = null }: { initialResult?:
               <h2 id="slack-heading" className="text-[15px] font-semibold">
                 Slack
               </h2>
-              <Badge variant="outline">Connection only</Badge>
+              <Badge variant="outline">No messages imported</Badge>
             </div>
             <p className="max-w-prose text-sm leading-relaxed text-muted-foreground">
-              Authorise Lumora in your Slack workspace. Only the connection is set up for now: channels
-              and messages aren’t imported yet. Lumora stores the access token encrypted and never shows it.
+              Authorise Lumora in your Slack workspace, then choose which channels it should use. Selecting
+              channels only saves your choice: no messages are imported yet. Lumora stores the access token
+              encrypted and never shows it.
             </p>
           </div>
         </div>
@@ -238,6 +265,18 @@ export function SlackIntegrationCard({ initialResult = null }: { initialResult?:
       )}
 
       {body}
+
+      {/* Mounted only while open, so the live channel list (and its draft) never outlives a visit. */}
+      {status?.connected && workspaceId && channelsOpen && (
+        <SlackChannelsDialog
+          open={channelsOpen}
+          onOpenChange={setChannelsOpen}
+          workspaceId={workspaceId}
+          teamName={status.team_name ?? "Slack"}
+          onReauthorize={() => void startConnect()}
+          reauthorizing={connect.isPending}
+        />
+      )}
 
       {status?.connected && status.connector_id && workspaceId && (
         <DisconnectSlackDialog

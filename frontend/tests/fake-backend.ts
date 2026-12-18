@@ -5,6 +5,7 @@ import type {
   DocumentResponse,
   DocumentStatus,
   SearchSource,
+  SlackChannel,
   UserResponse,
   WorkspaceResponse,
 } from "@/types/api";
@@ -168,7 +169,24 @@ export function createFakeBackend(options: {
     /** Held before a sync finishes, so tests can observe the in-flight state. */
     syncGate: null as null | (() => Promise<void>),
     /** Slack connection per workspace id; absent = not connected. */
-    slack: {} as Record<string, { connector_id: string; team_id: string; team_name: string; scopes: string[]; connected_at: string }>,
+    slack: {} as Record<
+      string,
+      {
+        connector_id: string;
+        team_id: string;
+        team_name: string;
+        scopes: string[];
+        connected_at: string;
+        missing_scopes?: string[];
+        private_channels_available?: boolean;
+      }
+    >,
+    /** What Slack currently lists per Lumora workspace id (the fake never returns more than this). */
+    slackChannels: {} as Record<string, SlackChannel[]>,
+    /** Saved channel ids per Lumora workspace id. */
+    slackSelected: {} as Record<string, string[]>,
+    /** Held before the channel list returns, so tests can observe the loading state. */
+    slackChannelsGate: null as null | (() => Promise<void>),
     /** Held before a Slack disconnect finishes, so tests can observe the in-flight state. */
     slackDisconnectGate: null as null | (() => Promise<void>),
     /** What a Slack disconnect reports for token revocation. */
@@ -242,9 +260,52 @@ export function createFakeBackend(options: {
       return json(
         200,
         connection
-          ? { connected: true, ...connection }
-          : { connected: false, connector_id: null, team_id: null, team_name: null, scopes: [], connected_at: null },
+          ? {
+              connected: true,
+              missing_scopes: [],
+              private_channels_available: true,
+              ...connection,
+              selected_channel_count: (state.slackSelected[workspaceId] ?? []).length,
+            }
+          : {
+              connected: false, connector_id: null, team_id: null, team_name: null, scopes: [], connected_at: null,
+              missing_scopes: [], private_channels_available: false, selected_channel_count: 0,
+            },
       );
+    }
+    if (call.path === "/api/v1/connectors/slack/channels" && call.method === "GET") {
+      const workspaceId = call.query.get("workspace_id") ?? "";
+      if (!ownsWorkspace(workspaceId)) return apiError(404, "WORKSPACE_NOT_FOUND", "Workspace not found");
+      const connection = state.slack[workspaceId];
+      if (!connection) return apiError(404, "SLACK_NOT_CONNECTED", "Slack is not connected for this workspace");
+      if (state.slackChannelsGate) await state.slackChannelsGate();
+      const saved = new Set(state.slackSelected[workspaceId] ?? []);
+      const listed = state.slackChannels[workspaceId] ?? [];
+      const listedIds = new Set(listed.map((c) => c.id));
+      return json(200, {
+        channels: listed.map((c) => ({ ...c, selected: saved.has(c.id) })),
+        unavailable_selected: [...saved]
+          .filter((id) => !listedIds.has(id))
+          .map((id) => ({ id, name: `gone-${id.toLowerCase()}`, is_private: false })),
+        private_channels_available: connection.private_channels_available ?? true,
+        missing_scopes: connection.missing_scopes ?? [],
+        truncated: false,
+      });
+    }
+    if (call.path === "/api/v1/connectors/slack/channels/selection" && call.method === "PUT") {
+      const body = call.body as { workspace_id?: string; channel_ids?: string[] };
+      const workspaceId = String(body?.workspace_id ?? "");
+      if (!ownsWorkspace(workspaceId)) return apiError(404, "WORKSPACE_NOT_FOUND", "Workspace not found");
+      const listed = state.slackChannels[workspaceId] ?? [];
+      const ids = [...new Set(body.channel_ids ?? [])];
+      if (ids.some((id) => !listed.some((c) => c.id === id))) {
+        return apiError(422, "SLACK_CHANNEL_NOT_ACCESSIBLE", "Some selected channels are not available to Lumora.");
+      }
+      state.slackSelected[workspaceId] = ids;
+      const selected = listed
+        .filter((c) => ids.includes(c.id))
+        .map((c) => ({ id: c.id, name: c.name, is_private: c.is_private, topic: c.topic, purpose: c.purpose, num_members: c.num_members }));
+      return json(200, { selected, count: selected.length });
     }
     if (call.path === "/api/v1/connectors/slack/authorize" && call.method === "POST") {
       const workspaceId = String((call.body as { workspace_id?: unknown })?.workspace_id ?? "");
@@ -262,6 +323,7 @@ export function createFakeBackend(options: {
       if (!entry) return apiError(404, "CONNECTOR_NOT_FOUND", "Connector not found");
       if (state.slackDisconnectGate) await state.slackDisconnectGate();
       delete state.slack[entry[0]];
+      delete state.slackSelected[entry[0]];
       return json(200, { disconnected: true, token_revoked: state.slackTokenRevoked });
     }
 

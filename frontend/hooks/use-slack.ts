@@ -16,6 +16,13 @@ function useSession() {
   return { userId: user?.id ?? null, signedIn: status === "authenticated" && user !== null };
 }
 
+export const slackChannelsKey = (userId: string | null, workspaceId: string): QueryKey => [
+  "slack",
+  userId ?? "anonymous",
+  workspaceId,
+  "channels",
+];
+
 export function useSlackStatus(workspaceId: string | null) {
   const { userId, signedIn } = useSession();
   return useQuery({
@@ -44,12 +51,41 @@ export function useDisconnectSlack() {
         team_name: null,
         scopes: [],
         connected_at: null,
+        missing_scopes: [],
+        private_channels_available: false,
+        selected_channel_count: 0,
       });
       void client.invalidateQueries({ queryKey: slackStatusKey(userId, workspaceId) });
       void client.invalidateQueries({ queryKey: ["connectors", userId ?? "anonymous", workspaceId] });
     },
     onError: (_error, { workspaceId }) => {
       void client.invalidateQueries({ queryKey: slackStatusKey(userId, workspaceId) });
+    },
+  });
+}
+
+/** Live channel list; only fetched while the picker is open, and never kept stale. */
+export function useSlackChannels(workspaceId: string | null, enabled: boolean) {
+  const { userId, signedIn } = useSession();
+  return useQuery({
+    queryKey: slackChannelsKey(userId, workspaceId ?? ""),
+    queryFn: ({ signal }) => slackApi.getSlackChannels(workspaceId!, signal),
+    enabled: enabled && signedIn && workspaceId !== null,
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  });
+}
+
+export function useSaveSlackChannels() {
+  const client = useQueryClient();
+  const { userId } = useSession();
+  return useMutation({
+    mutationFn: ({ workspaceId, channelIds }: { workspaceId: string; channelIds: string[] }) =>
+      slackApi.saveSlackChannelSelection(workspaceId, channelIds),
+    onSuccess: (_result, { workspaceId }) => {
+      // The status carries the saved count the card shows.
+      void client.invalidateQueries({ queryKey: slackStatusKey(userId, workspaceId), exact: true });
     },
   });
 }

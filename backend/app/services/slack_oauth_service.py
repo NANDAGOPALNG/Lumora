@@ -3,7 +3,8 @@
 Implements only: starting authorization, handling the callback (state
 validation, server-side code exchange, identity check, encrypted credential
 storage), connection status, and disconnect with token revocation. There is
-no channel discovery, message indexing or sync here.
+no message indexing or sync here (channel discovery and selection live in
+slack_channel_service.py).
 
 Security notes
 * The callback is a browser redirect from Slack and cannot carry the
@@ -41,6 +42,7 @@ from app.models.connector import Connector
 from app.models.slack_installation import SlackInstallation
 from app.repositories.connector_repository import ConnectorRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
+from app.repositories.slack_channel_selection_repository import SlackChannelSelectionRepository
 from app.repositories.slack_installation_repository import SlackInstallationRepository
 from app.repositories.workspace_repository import WorkspaceRepository
 from app.security.token_crypto import CredentialCryptoError, TokenCipher
@@ -97,6 +99,7 @@ class SlackOAuthService:
         self._client = client
         self.states = OAuthStateRepository(session)
         self.installations = SlackInstallationRepository(session)
+        self.selections = SlackChannelSelectionRepository(session)
         self.connectors = ConnectorRepository(session)
         self.workspaces = WorkspaceRepository(session)
 
@@ -124,6 +127,21 @@ class SlackOAuthService:
             client_secret=self.settings.slack_client_secret.get_secret_value(),
             redirect_uri=self.settings.slack_redirect_uri,
         )
+
+    # -- credential access for other Slack services -------------------------
+
+    def bot_token(self, installation: SlackInstallation) -> str:
+        """Decrypt this installation's bot token (backend use only: it must
+        never be returned, logged or put in an exception)."""
+        return self._cipher().decrypt(
+            installation.encrypted_bot_token,
+            context=_aad(
+                installation.id, installation.connector_id, installation.workspace_id, "bot_token"
+            ),
+        )
+
+    def slack_client(self) -> SlackClient:
+        return self._slack()
 
     # -- start -------------------------------------------------------------
 
@@ -332,6 +350,8 @@ class SlackOAuthService:
                 )
 
         # Always remove our copy of the credentials: the user asked to disconnect.
+        # Channel selections go with them (explicitly, and by FK cascade as a backstop).
+        await self.selections.delete_for_installation(installation.id)
         await self.installations.delete(installation)
         await self.connectors.delete_for_owner(connector_id, user_id)
         await self.session.commit()

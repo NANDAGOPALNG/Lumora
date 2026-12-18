@@ -39,7 +39,7 @@ function getBaseUrl(): string {
 }
 
 interface RequestOptions {
-  method?: "GET" | "POST" | "PATCH" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   /** Attach the Bearer token and treat 401 as an invalid session. Default: true. */
   auth?: boolean;

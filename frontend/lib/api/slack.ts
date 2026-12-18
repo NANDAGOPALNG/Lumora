@@ -1,5 +1,7 @@
 import type {
   SlackAuthorizeResponse,
+  SlackChannelsResponse,
+  SlackSelectionResponse,
   SlackDisconnectResponse,
   SlackStatusResponse,
 } from "@/types/api";
@@ -24,4 +26,22 @@ export function getSlackStatus(workspaceId: string, signal?: AbortSignal): Promi
 /** Revokes the token at Slack (best effort) and deletes the stored credentials. */
 export function disconnectSlack(connectorId: string): Promise<SlackDisconnectResponse> {
   return apiFetch<SlackDisconnectResponse>(`${BASE}/${encodeURIComponent(connectorId)}`, { method: "DELETE" });
+}
+
+/** Channels the bot can discover, each flagged with its saved selection state. Fetched live from Slack. */
+export function getSlackChannels(workspaceId: string, signal?: AbortSignal): Promise<SlackChannelsResponse> {
+  return apiFetch<SlackChannelsResponse>(`${BASE}/channels?workspace_id=${encodeURIComponent(workspaceId)}`, {
+    signal,
+  });
+}
+
+/** Saves the complete desired selection (channel ids only; the server fetches the metadata itself). */
+export function saveSlackChannelSelection(
+  workspaceId: string,
+  channelIds: string[],
+): Promise<SlackSelectionResponse> {
+  return apiFetch<SlackSelectionResponse>(`${BASE}/channels/selection`, {
+    method: "PUT",
+    body: { workspace_id: workspaceId, channel_ids: channelIds },
+  });
 }

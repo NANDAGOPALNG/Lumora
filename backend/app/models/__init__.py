@@ -4,6 +4,7 @@ from .conversation import Conversation
 from .document import Document, DocumentStatus
 from .message import Message
 from .oauth_state import OAuthState
+from .slack_channel_selection import SlackChannelSelection
 from .slack_installation import SlackInstallation
 from .user import User
 from .workspace import Workspace
@@ -19,4 +20,5 @@ __all__ = [
     "Connector",
     "OAuthState",
     "SlackInstallation",
+    "SlackChannelSelection",
 ]

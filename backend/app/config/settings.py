@@ -89,7 +89,10 @@ class Settings(BaseSettings):
     # URL-safe base64 of 32 random bytes (AES-256-GCM key) used to encrypt
     # stored Slack tokens. Never hardcode; never reuse another secret.
     slack_token_encryption_key: Optional[SecretStr] = None
-    slack_bot_scopes: str = "channels:read,channels:history"
+    # channels:read lists public channels; groups:read lets the bot discover
+    # the private channels it has been invited to (Stage 7B). Message-history
+    # scopes are unchanged from Stage 7A and unused until a later stage.
+    slack_bot_scopes: str = "channels:read,groups:read,channels:history"
     # Where the Slack callback sends the browser afterwards. Defaults to the
     # first CORS origin (the deployed frontend).
     frontend_base_url: Optional[str] = None

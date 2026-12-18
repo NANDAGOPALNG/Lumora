@@ -222,10 +222,57 @@ export interface SlackStatusResponse {
   team_name: string | null;
   scopes: string[];
   connected_at: IsoDateTime | null;
+  /** Discovery scopes this installation lacks; non-empty means "reauthorize Slack". */
+  missing_scopes: string[];
+  private_channels_available: boolean;
+  /** Saved channel selection size (from our database; no Slack call). */
+  selected_channel_count: number;
 }
 
 export interface SlackDisconnectResponse {
   disconnected: boolean;
   /** False when Slack couldn't be reached to revoke; the stored credentials are removed regardless. */
   token_revoked: boolean;
+}
+
+export interface SlackChannel {
+  id: string;
+  name: string;
+  is_private: boolean;
+  topic: string;
+  purpose: string;
+  num_members: number | null;
+  /** Whether the bot has been added to the channel (informational). */
+  is_member: boolean;
+  selected: boolean;
+}
+
+export interface SlackUnavailableChannel {
+  id: string;
+  name: string;
+  is_private: boolean;
+}
+
+export interface SlackChannelsResponse {
+  channels: SlackChannel[];
+  /** Saved selections Slack no longer lists (archived, deleted or access lost). */
+  unavailable_selected: SlackUnavailableChannel[];
+  private_channels_available: boolean;
+  missing_scopes: string[];
+  /** True when the list is incomplete because of the server's page cap. */
+  truncated: boolean;
+}
+
+export interface SlackSelectedChannel {
+  id: string;
+  name: string;
+  is_private: boolean;
+  topic: string;
+  purpose: string;
+  num_members: number | null;
+}
+
+export interface SlackSelectionResponse {
+  selected: SlackSelectedChannel[];
+  count: number;
 }
