@@ -8,11 +8,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.api.v1.auth import router as auth_router
+from app.security.log_redaction import install_log_redaction
 from app.api.v1.chat import router as chat_router
 from app.api.v1.connectors import router as connectors_router
 from app.api.v1.dashboard import router as dashboard_router
 from app.api.v1.document import router as documents_router
 from app.api.v1.search import router as search_router
+from app.api.v1.slack import router as slack_router
 from app.api.v1.workspace import router as workspaces_router
 from app.config.settings import Settings
 from app.database.session import dispose_engine
@@ -21,6 +23,7 @@ from app.storage.factory import BACKEND_LOCAL, configured_backend, validate_stor
 # Load settings and configure logging
 settings = Settings.get_instance()
 settings.configure_logging()
+install_log_redaction()
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +58,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -64,6 +67,7 @@ app.include_router(workspaces_router, prefix="/api/v1")
 app.include_router(documents_router, prefix="/api/v1")
 app.include_router(search_router, prefix="/api/v1")
 app.include_router(chat_router, prefix="/api/v1")
+app.include_router(slack_router, prefix="/api/v1")
 app.include_router(connectors_router, prefix="/api/v1")
 app.include_router(dashboard_router, prefix="/api/v1")
 

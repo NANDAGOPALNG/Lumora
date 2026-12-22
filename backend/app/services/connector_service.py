@@ -699,6 +699,19 @@ class ConnectorService:
         that's an intentional, conservative choice preserved from
         before Wave 5C, out of scope for this wave to change.
         """
+        connector = await self.connector_repository.get_by_id_and_workspace_owner(
+            connector_id, user_id
+        )
+        if connector is None:
+            raise ConnectorNotFoundError(f"Connector {connector_id} was not found")
+        if connector.type == "slack":
+            # Slack credentials are encrypted in their own table and the token
+            # must be revoked at Slack; deleting the row here would cascade the
+            # credentials away and leave a live, un-revoked token behind.
+            raise ConnectorTypeMismatchError(
+                "Slack connections must be removed with the Slack disconnect endpoint"
+            )
+
         deleted = await self.connector_repository.delete_for_owner(
             connector_id, user_id
         )

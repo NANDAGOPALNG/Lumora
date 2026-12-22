@@ -1,4 +1,4 @@
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings
 from typing import List, Optional
 from enum import Enum
@@ -79,6 +79,46 @@ class Settings(BaseSettings):
     gemini_api_key: Optional[str] = None
     gemini_model_name: str = "gemini-3.6-flash"
 
+    # Slack OAuth connector (all optional; the Slack feature is simply
+    # unavailable until the four SLACK_* credentials below are all set).
+    # Secrets use SecretStr so they never appear in a repr, log line or
+    # settings validation error.
+    slack_client_id: Optional[str] = None
+    slack_client_secret: Optional[SecretStr] = None
+    slack_redirect_uri: Optional[str] = None
+    # URL-safe base64 of 32 random bytes (AES-256-GCM key) used to encrypt
+    # stored Slack tokens. Never hardcode; never reuse another secret.
+    slack_token_encryption_key: Optional[SecretStr] = None
+    # channels:read lists public channels; groups:read lets the bot discover
+    # the private channels it has been invited to (Stage 7B). Reading messages
+    # (Stage 7C) needs channels:history for public and groups:history for
+    # private channels: groups:read does NOT grant access to private messages.
+    slack_bot_scopes: str = "channels:read,groups:read,channels:history,groups:history"
+
+    # --- Slack message import (Stage 7C) -------------------------------------
+    # Only parent messages newer than this many days are imported, and a
+    # thread is revisited on every run while its parent is inside the window.
+    slack_sync_history_days: int = Field(default=90, ge=1, le=3650)
+    # Parent messages read per channel per run (memory/time bound).
+    slack_sync_max_messages_per_channel: int = Field(default=5000, ge=1, le=100000)
+    slack_sync_max_replies_per_thread: int = Field(default=1000, ge=1, le=10000)
+    # Page size requested from Slack. Slack may return fewer (apps limited by
+    # Slack's non-Marketplace rules get at most 15); every cursor is followed.
+    slack_history_page_size: int = Field(default=200, ge=1, le=1000)
+    # Minimum spacing between history/replies calls. 0 for internal apps;
+    # ~60 for apps Slack limits to 1 request/minute. Retry-After is always honoured on top.
+    slack_api_min_interval_seconds: float = Field(default=0.0, ge=0, le=3600)
+    # Longest single Retry-After wait accepted, and retries per call after one.
+    slack_rate_limit_max_wait_seconds: int = Field(default=120, ge=1, le=3600)
+    slack_rate_limit_max_retries: int = Field(default=5, ge=0, le=50)
+    # A run is stopped (reported as partial) after this long.
+    slack_sync_max_runtime_seconds: int = Field(default=1800, ge=30, le=86400)
+    # A running sync with no heartbeat for this long is treated as interrupted.
+    slack_sync_stale_after_seconds: int = Field(default=300, ge=30, le=86400)
+    # Where the Slack callback sends the browser afterwards. Defaults to the
+    # first CORS origin (the deployed frontend).
+    frontend_base_url: Optional[str] = None
+
     # CORS: comma-separated list of allowed browser origins (e.g. the
     # Next.js frontend). Empty in production unless explicitly set.
     cors_origins: str = _DEFAULT_CORS_ORIGINS
@@ -136,7 +176,58 @@ class Settings(BaseSettings):
                 )
             if "*" in self.cors_origin_list or not self.cors_origin_list:
                 raise ValueError("CORS_ORIGINS must list explicit origins in production, not '*'")
+        self._validate_slack_settings()
         return self
+
+    def _validate_slack_settings(self) -> None:
+        """Slack is optional, but a half-configured or malformed setup fails
+        at startup. Messages name variables only, never values."""
+        required = {
+            "SLACK_CLIENT_ID": self.slack_client_id,
+            "SLACK_CLIENT_SECRET": self.slack_client_secret,
+            "SLACK_REDIRECT_URI": self.slack_redirect_uri,
+            "SLACK_TOKEN_ENCRYPTION_KEY": self.slack_token_encryption_key,
+        }
+        provided = [name for name, value in required.items() if value]
+        if not provided:
+            return
+        missing = [name for name, value in required.items() if not value]
+        if missing:
+            raise ValueError(
+                "Slack is partially configured; also set: " + ", ".join(missing)
+            )
+
+        # Imported here to keep settings importable without the crypto module's deps.
+        from app.security.token_crypto import CredentialCryptoError, TokenCipher
+
+        try:
+            TokenCipher.from_encoded(self.slack_token_encryption_key.get_secret_value())
+        except CredentialCryptoError:
+            raise ValueError(
+                "SLACK_TOKEN_ENCRYPTION_KEY must be URL-safe base64 of exactly 32 bytes"
+            ) from None
+        if self.environment == Environment.PRODUCTION and not self.slack_redirect_uri.startswith(
+            "https://"
+        ):
+            raise ValueError("SLACK_REDIRECT_URI must use https:// in production")
+
+    @property
+    def slack_configured(self) -> bool:
+        return all(
+            (
+                self.slack_client_id,
+                self.slack_client_secret,
+                self.slack_redirect_uri,
+                self.slack_token_encryption_key,
+            )
+        )
+
+    @property
+    def frontend_redirect_base(self) -> str:
+        base = self.frontend_base_url or (
+            self.cors_origin_list[0] if self.cors_origin_list else "http://localhost:3000"
+        )
+        return base.rstrip("/")
 
     @property
     def cors_origin_list(self) -> List[str]:
