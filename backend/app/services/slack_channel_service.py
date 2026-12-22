@@ -103,6 +103,28 @@ def missing_discovery_scopes(granted: str, configured: str) -> List[str]:
     return [scope for scope in wanted if scope not in have]
 
 
+HISTORY_PUBLIC_SCOPE = "channels:history"
+HISTORY_PRIVATE_SCOPE = "groups:history"
+
+
+def missing_history_scopes(granted: str, configured: str) -> List[str]:
+    """History scopes the server requests but this installation lacks.
+
+    groups:read does NOT imply groups:history, so each is checked on its own.
+    Only scopes the operator configured are reported (otherwise reauthorizing
+    could never resolve them)."""
+    have = set(granted_scopes(granted))
+    wanted = [s for s in (HISTORY_PUBLIC_SCOPE, HISTORY_PRIVATE_SCOPE) if s in granted_scopes(configured)]
+    return [scope for scope in wanted if scope not in have]
+
+
+@dataclass(frozen=True)
+class SelectionSaved:
+    rows: List[SlackChannelSelection]
+    removed_documents: int = 0
+    cleanup_pending: bool = False
+
+
 @dataclass(frozen=True)
 class DiscoveredChannel:
     channel: SlackChannel
@@ -132,10 +154,12 @@ class SlackChannelService:
         session: AsyncSession,
         settings: Optional[Settings] = None,
         client: Optional[SlackClient] = None,
+        content_cleanup=None,
     ):
         self.session = session
         self.settings = settings or Settings.get_instance()
         self._oauth = SlackOAuthService(session, self.settings, client)
+        self._cleanup = content_cleanup
         self.installations = SlackInstallationRepository(session)
         self.selections = SlackChannelSelectionRepository(session)
         self.workspaces = WorkspaceRepository(session)
@@ -218,7 +242,7 @@ class SlackChannelService:
 
     async def save_selection(
         self, user_id: UUID, workspace_id: UUID, channel_ids: Sequence[str]
-    ) -> List[SlackChannelSelection]:
+    ) -> SelectionSaved:
         """Make the stored selection exactly `channel_ids` (deduplicated).
 
         Every id must be a channel the bot can discover right now, and the
@@ -254,6 +278,7 @@ class SlackChannelService:
         if installation.id != installation_id:
             raise SlackSelectionConflictError("installation changed")
         try:
+            previous = {r.channel_id for r in await self.selections.list_for_installation(installation_id)}
             rows = await self.selections.replace(installation_id, desired)
             await self.session.commit()
         except IntegrityError:
@@ -262,4 +287,23 @@ class SlackChannelService:
         except Exception:
             await self.session.rollback()
             raise
-        return rows
+
+        removed_channels = previous - set(desired)
+        removed = 0
+        pending = False
+        if removed_channels and self._cleanup is not None:
+            # The selection is already saved; a cleanup failure is reported (and
+            # retried by the next import's self-healing step), never hidden.
+            try:
+                result = await self._cleanup.delete_documents(
+                    connector_id=installation.connector_id,
+                    workspace_id=workspace_id,
+                    user_id=user_id,
+                    channel_ids=removed_channels,
+                )
+                removed, pending = result.deleted, result.failed > 0
+            except Exception as exc:  # noqa: BLE001 - reported to the caller as cleanup_pending
+                logger.error("Slack deselection cleanup failed: %s", type(exc).__name__)
+                await self.session.rollback()
+                pending = True
+        return SelectionSaved(rows=rows, removed_documents=removed, cleanup_pending=pending)

@@ -1,8 +1,9 @@
 """Minimal Slack Web API client for the OAuth v2 flow.
 
 Methods used: oauth.v2.access (code exchange), auth.test (identity check
-of the new bot token), auth.revoke and, since Stage 7B, conversations.list
-(channel discovery; no messages are ever read here). Calls are
+of the new bot token), auth.revoke, conversations.list (Stage 7B channel
+discovery) and, since Stage 7C, conversations.history / conversations.replies
+(message import, only ever called for channels the user selected). Calls are
 synchronous `requests` calls (as in the GitHub connector); the service
 runs them in a worker thread.
 
@@ -89,6 +90,31 @@ class SlackIdentity:
     team_id: str
     team_name: str
     bot_user_id: str
+    # The workspace's own URL (https://<domain>.slack.com/), used only to
+    # build message permalinks; None if Slack did not return a safe one.
+    workspace_url: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class SlackMessage:
+    """One Slack message as needed for import. Only text and identifiers are
+    kept; files, attachments and reactions are deliberately ignored."""
+
+    ts: str
+    text: str
+    user: Optional[str] = None
+    bot_name: Optional[str] = None
+    subtype: Optional[str] = None
+    thread_ts: Optional[str] = None
+    reply_count: int = 0
+    latest_reply: Optional[str] = None
+    edited_ts: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class SlackMessagePage:
+    messages: List[SlackMessage]
+    next_cursor: str  # "" when there are no more pages
 
 
 def build_authorize_url(
@@ -111,6 +137,58 @@ def _retry_after(response: Any) -> Optional[int]:
 
 def _text(value: Any) -> str:
     return value.strip()[:_FIELD_MAX] if isinstance(value, str) else ""
+
+
+_TS = re.compile(r"^\d{1,12}\.\d{1,10}$")
+
+
+def _safe_workspace_url(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    match = re.match(r"^https://[a-z0-9-]+\.slack\.com/?$", value.strip())
+    return value.strip().rstrip("/") if match else None
+
+
+def _parse_message(raw: Any) -> Optional[SlackMessage]:
+    """One history/replies entry, or None if malformed (a response is never trusted)."""
+    if not isinstance(raw, dict):
+        return None
+    ts = raw.get("ts")
+    if not (isinstance(ts, str) and _TS.match(ts)):
+        return None
+    thread_ts = raw.get("thread_ts")
+    latest = raw.get("latest_reply")
+    edited = raw.get("edited")
+    count = raw.get("reply_count")
+    profile = raw.get("bot_profile")
+    bot_name = raw.get("username") if isinstance(raw.get("username"), str) else None
+    if isinstance(profile, dict) and isinstance(profile.get("name"), str):
+        bot_name = profile["name"]
+    if bot_name is None and isinstance(raw.get("bot_id"), str):
+        bot_name = raw["bot_id"]
+    user = raw.get("user")
+    return SlackMessage(
+        ts=ts,
+        text=raw["text"] if isinstance(raw.get("text"), str) else "",
+        user=user if isinstance(user, str) and user else None,
+        bot_name=bot_name[:80] if bot_name else None,
+        subtype=raw["subtype"] if isinstance(raw.get("subtype"), str) else None,
+        thread_ts=thread_ts if isinstance(thread_ts, str) and _TS.match(thread_ts) else None,
+        reply_count=count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0,
+        latest_reply=latest if isinstance(latest, str) and _TS.match(latest) else None,
+        edited_ts=edited.get("ts") if isinstance(edited, dict) and isinstance(edited.get("ts"), str) else None,
+    )
+
+
+def _parse_message_page(payload: Dict[str, Any]) -> SlackMessagePage:
+    raw = payload.get("messages")
+    if not isinstance(raw, list):
+        raise SlackAPIError("slack_bad_response")
+    meta = payload.get("response_metadata")
+    cursor = meta.get("next_cursor") if isinstance(meta, dict) else ""
+    cursor = cursor.strip() if isinstance(cursor, str) else ""
+    messages = [m for m in (_parse_message(item) for item in raw) if m is not None]
+    return SlackMessagePage(messages=messages, next_cursor=cursor)
 
 
 def _parse_channel(raw: Any) -> Optional[SlackChannel]:
@@ -213,7 +291,10 @@ class SlackClient:
         if not (isinstance(team_id, str) and isinstance(bot_user_id, str)):
             raise SlackAPIError("slack_bad_response")
         return SlackIdentity(
-            team_id=team_id, team_name=str(payload.get("team") or ""), bot_user_id=bot_user_id
+            team_id=team_id,
+            team_name=str(payload.get("team") or ""),
+            bot_user_id=bot_user_id,
+            workspace_url=_safe_workspace_url(payload.get("url")),
         )
 
     def revoke(self, bot_token: str) -> bool:
@@ -273,3 +354,47 @@ class SlackClient:
                 raise
             time.sleep(exc.retry_after)
             return self._post(method, **kwargs)
+
+    # -- message import (Stage 7C) -----------------------------------------
+    # These make exactly one HTTP call and never retry or sleep: the sync
+    # service owns pacing and Retry-After handling (SlackRateLimitedError
+    # carries `retry_after`), so waits can be bounded, configured and
+    # reported there.
+
+    def conversation_history(
+        self,
+        bot_token: str,
+        channel_id: str,
+        *,
+        oldest: Optional[str] = None,
+        cursor: str = "",
+        limit: int = 200,
+    ) -> SlackMessagePage:
+        """One page of top-level messages (newest first) from a channel."""
+        data: Dict[str, Any] = {"channel": channel_id, "limit": str(limit), "inclusive": "false"}
+        if oldest:
+            data["oldest"] = oldest
+        if cursor:
+            data["cursor"] = cursor
+        payload = self._post(
+            "conversations.history", headers={"Authorization": f"Bearer {bot_token}"}, data=data
+        )
+        return _parse_message_page(payload)
+
+    def thread_replies(
+        self,
+        bot_token: str,
+        channel_id: str,
+        thread_ts: str,
+        *,
+        cursor: str = "",
+        limit: int = 200,
+    ) -> SlackMessagePage:
+        """One page of a thread: the parent first, then its replies (oldest first)."""
+        data: Dict[str, Any] = {"channel": channel_id, "ts": thread_ts, "limit": str(limit)}
+        if cursor:
+            data["cursor"] = cursor
+        payload = self._post(
+            "conversations.replies", headers={"Authorization": f"Bearer {bot_token}"}, data=data
+        )
+        return _parse_message_page(payload)

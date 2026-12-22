@@ -18,6 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/shared/empty-state";
 import { DisconnectSlackDialog } from "@/components/integrations/disconnect-slack-dialog";
 import { SlackChannelsDialog } from "@/components/integrations/slack-channels-dialog";
+import { SlackSyncPanel } from "@/components/integrations/slack-sync-panel";
 
 function describeConnectError(error: unknown): string {
   if (error instanceof ApiError && error.code === "SLACK_NOT_CONFIGURED") {
@@ -29,8 +30,8 @@ function describeConnectError(error: unknown): string {
 /**
  * Connects a workspace to a Slack workspace through Slack's OAuth consent screen. The bot token never
  * reaches the browser: the backend exchanges the code, encrypts the token and only reports whether
- * (and to which Slack workspace) the connection exists. Nothing is imported yet; channel selection
- * and syncing come in a later stage.
+ * (and to which Slack workspace) the connection exists. The user then picks channels and starts an
+ * import, which the server runs in the background; the card follows its progress.
  */
 export function SlackIntegrationCard({ initialResult = null }: { initialResult?: SlackCallbackResult | null }) {
   const client = useQueryClient();
@@ -158,6 +159,13 @@ export function SlackIntegrationCard({ initialResult = null }: { initialResult?:
             </Button>
           </div>
         </div>
+        <SlackSyncPanel
+          workspaceId={workspaceId!}
+          selectedCount={selected}
+          missingHistoryScopes={status.missing_history_scopes ?? []}
+          onReauthorize={() => void startConnect()}
+          reauthorizing={connect.isPending}
+        />
         {needsReauth && (
           <div className="flex flex-col gap-2 rounded-lg border px-3.5 py-3 text-sm sm:flex-row sm:items-center sm:justify-between">
             <p>
@@ -199,9 +207,9 @@ export function SlackIntegrationCard({ initialResult = null }: { initialResult?:
               <Badge variant="outline">No messages imported</Badge>
             </div>
             <p className="max-w-prose text-sm leading-relaxed text-muted-foreground">
-              Authorise Lumora in your Slack workspace, then choose which channels it should use. Selecting
-              channels only saves your choice: no messages are imported yet. Lumora stores the access token
-              encrypted and never shows it.
+              Authorise Lumora in your Slack workspace, choose which channels it should use, then import their
+              recent threads so you can search them. Nothing is imported until you start it. Lumora stores the
+              access token encrypted and never shows it.
             </p>
           </div>
         </div>

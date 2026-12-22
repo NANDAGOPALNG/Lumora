@@ -227,6 +227,8 @@ export interface SlackStatusResponse {
   private_channels_available: boolean;
   /** Saved channel selection size (from our database; no Slack call). */
   selected_channel_count: number;
+  /** History scopes (channels:history / groups:history) this installation lacks; reauthorize to import. */
+  missing_history_scopes: string[];
 }
 
 export interface SlackDisconnectResponse {
@@ -275,4 +277,56 @@ export interface SlackSelectedChannel {
 export interface SlackSelectionResponse {
   selected: SlackSelectedChannel[];
   count: number;
+  /** Imported documents removed because their channel was deselected. */
+  removed_documents: number;
+  /** True when some could not be removed yet; the next import retries them. */
+  cleanup_pending: boolean;
+}
+
+export type SlackSyncRunStatus = "queued" | "running" | "completed" | "completed_with_errors" | "failed";
+
+export interface SlackSyncChannelResult {
+  channel_id: string;
+  name: string;
+  status: "ok" | "partial" | "failed";
+  code: string | null;
+  /** Fixed, user-safe wording from the server; never a raw Slack error. */
+  message: string | null;
+  reauthorize: boolean;
+  threads_added: number;
+  threads_updated: number;
+  threads_unchanged: number;
+  threads_skipped: number;
+  threads_failed: number;
+  truncated: boolean;
+}
+
+export interface SlackSyncRun {
+  id: Uuid;
+  status: SlackSyncRunStatus;
+  active: boolean;
+  error_code: string | null;
+  message: string | null;
+  reauthorize: boolean;
+  created_at: IsoDateTime;
+  started_at: IsoDateTime | null;
+  finished_at: IsoDateTime | null;
+  channels_total: number;
+  channels_completed: number;
+  channels_failed: number;
+  threads_added: number;
+  threads_updated: number;
+  threads_unchanged: number;
+  threads_skipped: number;
+  threads_failed: number;
+  messages_seen: number;
+  documents_deleted: number;
+  channel_results: SlackSyncChannelResult[];
+}
+
+export interface SlackSyncStatusResponse {
+  run: SlackSyncRun | null;
+  /** Slack threads currently searchable in this workspace. */
+  documents_imported: number;
+  selected_channel_count: number;
 }

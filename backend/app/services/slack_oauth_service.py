@@ -93,10 +93,12 @@ class SlackOAuthService:
         session: AsyncSession,
         settings: Optional[Settings] = None,
         client: Optional[SlackClient] = None,
+        content_cleanup=None,
     ):
         self.session = session
         self.settings = settings or Settings.get_instance()
         self._client = client
+        self._cleanup = content_cleanup
         self.states = OAuthStateRepository(session)
         self.installations = SlackInstallationRepository(session)
         self.selections = SlackChannelSelectionRepository(session)
@@ -330,6 +332,24 @@ class SlackOAuthService:
         connector = await self.connectors.get_by_id_and_workspace_owner(connector_id, user_id)
         if installation is None or connector is None or connector.type != SLACK_CONNECTOR_TYPE:
             raise SlackConnectionNotFoundError("Slack connection not found")
+
+        # Imported content goes first, and loudly: if it cannot be fully removed we
+        # stop before touching credentials, because deleting the connector would
+        # orphan the documents (documents.connector_id is SET NULL on delete) and
+        # leave them searchable with no way to clean them up by connector.
+        installation_id = installation.id
+        workspace_id = installation.workspace_id
+        if self._cleanup is not None:
+            from app.repositories.slack_sync_run_repository import SlackSyncRunRepository
+            from app.services.slack_sync_service import SlackCleanupFailedError
+
+            await SlackSyncRunRepository(self.session).cancel_active(installation_id, "disconnected")
+            await self.session.commit()
+            result = await self._cleanup.delete_documents(
+                connector_id=connector_id, workspace_id=workspace_id, user_id=user_id
+            )
+            if result.failed:
+                raise SlackCleanupFailedError("imported content could not be fully removed")
 
         token_revoked = False
         try:

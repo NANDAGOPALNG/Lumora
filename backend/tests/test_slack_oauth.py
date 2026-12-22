@@ -239,7 +239,7 @@ def test_authorize_returns_slack_url_and_stores_only_a_state_digest(harness, sla
     q = {k: v[0] for k, v in parse_qs(url.query).items()}
     assert q["client_id"] == CLIENT_ID
     assert q["redirect_uri"] == REDIRECT
-    assert q["scope"] == "channels:read,groups:read,channels:history"
+    assert q["scope"] == "channels:read,groups:read,channels:history,groups:history"
     assert CLIENT_SECRET not in body["authorization_url"]
 
     state = q["state"]
@@ -267,8 +267,14 @@ def test_authorize_rejects_a_workspace_the_user_does_not_own(harness, slack):
 
 
 def test_authorize_reports_unconfigured_slack(harness, monkeypatch):
+    # Settings also reads backend/.env, which on a developer machine usually holds real Slack
+    # credentials; deleting the process variables alone would not make Slack "unconfigured".
+    # Disable only the .env file for this test (production loading is unchanged), and pin the
+    # four variables to unset in the process environment as well.
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
     for k in ("SLACK_CLIENT_ID", "SLACK_CLIENT_SECRET", "SLACK_REDIRECT_URI", "SLACK_TOKEN_ENCRYPTION_KEY"):
         monkeypatch.delenv(k, raising=False)
+    assert not Settings.get_instance().slack_configured
     r = _authorize(harness, harness.user_a, harness.workspace_a)
     assert r.status_code == 503 and r.json()["error"]["code"] == "SLACK_NOT_CONFIGURED"
 
@@ -368,7 +374,7 @@ def test_a_state_is_bound_to_the_user_that_started_it(harness, slack):
     assert inst.workspace_id == harness.workspace_a.id
     assert harness.client.get(f"{BASE}/status", params={"workspace_id": str(harness.workspace_b.id)}, headers=harness.headers(harness.user_b)).json() == {
         "connected": False, "connector_id": None, "team_id": None, "team_name": None, "scopes": [], "connected_at": None,
-        "missing_scopes": [], "private_channels_available": False, "selected_channel_count": 0,
+        "missing_scopes": [], "private_channels_available": False, "selected_channel_count": 0, "missing_history_scopes": [],
     }
 
 
@@ -505,7 +511,7 @@ def test_status_when_not_connected_and_when_connected(harness, slack):
     assert body["connector_id"] == str(connector.id)
     # safe metadata only
     assert set(body) == {"connected", "connector_id", "team_id", "team_name", "scopes", "connected_at",
-                         "missing_scopes", "private_channels_available", "selected_channel_count"}
+                         "missing_scopes", "private_channels_available", "selected_channel_count", "missing_history_scopes"}
     dumped = harness.client.get(url, params=params, headers=h).text
     for secret in (BOT_TOKEN, CODE, CLIENT_SECRET, "encrypted", "xoxb"):
         assert secret not in dumped

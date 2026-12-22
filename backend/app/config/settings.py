@@ -90,9 +90,31 @@ class Settings(BaseSettings):
     # stored Slack tokens. Never hardcode; never reuse another secret.
     slack_token_encryption_key: Optional[SecretStr] = None
     # channels:read lists public channels; groups:read lets the bot discover
-    # the private channels it has been invited to (Stage 7B). Message-history
-    # scopes are unchanged from Stage 7A and unused until a later stage.
-    slack_bot_scopes: str = "channels:read,groups:read,channels:history"
+    # the private channels it has been invited to (Stage 7B). Reading messages
+    # (Stage 7C) needs channels:history for public and groups:history for
+    # private channels: groups:read does NOT grant access to private messages.
+    slack_bot_scopes: str = "channels:read,groups:read,channels:history,groups:history"
+
+    # --- Slack message import (Stage 7C) -------------------------------------
+    # Only parent messages newer than this many days are imported, and a
+    # thread is revisited on every run while its parent is inside the window.
+    slack_sync_history_days: int = Field(default=90, ge=1, le=3650)
+    # Parent messages read per channel per run (memory/time bound).
+    slack_sync_max_messages_per_channel: int = Field(default=5000, ge=1, le=100000)
+    slack_sync_max_replies_per_thread: int = Field(default=1000, ge=1, le=10000)
+    # Page size requested from Slack. Slack may return fewer (apps limited by
+    # Slack's non-Marketplace rules get at most 15); every cursor is followed.
+    slack_history_page_size: int = Field(default=200, ge=1, le=1000)
+    # Minimum spacing between history/replies calls. 0 for internal apps;
+    # ~60 for apps Slack limits to 1 request/minute. Retry-After is always honoured on top.
+    slack_api_min_interval_seconds: float = Field(default=0.0, ge=0, le=3600)
+    # Longest single Retry-After wait accepted, and retries per call after one.
+    slack_rate_limit_max_wait_seconds: int = Field(default=120, ge=1, le=3600)
+    slack_rate_limit_max_retries: int = Field(default=5, ge=0, le=50)
+    # A run is stopped (reported as partial) after this long.
+    slack_sync_max_runtime_seconds: int = Field(default=1800, ge=30, le=86400)
+    # A running sync with no heartbeat for this long is treated as interrupted.
+    slack_sync_stale_after_seconds: int = Field(default=300, ge=30, le=86400)
     # Where the Slack callback sends the browser afterwards. Defaults to the
     # first CORS origin (the deployed frontend).
     frontend_base_url: Optional[str] = None

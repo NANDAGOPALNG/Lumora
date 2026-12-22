@@ -28,6 +28,7 @@ import main
 from app.api.v1.document.router import get_vector_store
 from app.auth.token_manager import TokenManager
 from app.config.settings import Settings
+from app.storage import factory as storage_factory
 from app.database.base import Base
 from app.database.session import get_db
 from app.models.user import User
@@ -60,8 +61,15 @@ def storage_and_embeddings(monkeypatch):
     """Per-test temp document storage plus a fake embedding model."""
     temp_dir = tempfile.mkdtemp(prefix="lumora-w7-")
     monkeypatch.setenv("DOCUMENT_STORAGE_PATH", temp_dir)
+    # Hermetic storage: a developer's .env may select Cloudflare R2 (with real
+    # credentials). Process environment variables beat .env, so pin the local
+    # backend here; tests that exercise R2 select it afterwards via `fake_r2`.
+    # Without this the suite would write test documents to the real bucket.
+    monkeypatch.setenv("DOCUMENT_STORAGE_BACKEND", "local")
+    storage_factory.reset_cache()
     monkeypatch.setattr(document_service_module, "embed_texts", fake_embed_texts)
     yield temp_dir
+    storage_factory.reset_cache()
     shutil.rmtree(temp_dir, ignore_errors=True)
 
 

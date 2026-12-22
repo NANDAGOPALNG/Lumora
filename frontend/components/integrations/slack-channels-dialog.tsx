@@ -225,6 +225,14 @@ function ChannelPicker({
           ? "Slack channel selection cleared"
           : `Saved ${result.count} Slack channel${result.count === 1 ? "" : "s"}`,
       );
+      if (result.removed_documents > 0) {
+        toast.info(
+          `Removed ${result.removed_documents} imported thread${result.removed_documents === 1 ? "" : "s"} from deselected channels`,
+        );
+      }
+      if (result.cleanup_pending) {
+        toast.error("Some imported threads couldn’t be removed yet. They’ll be removed on the next import.");
+      }
       onSaved();
     } catch (err) {
       setError(describeChannelsError(err).message);

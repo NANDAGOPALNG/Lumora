@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { disconnectSlack, getSlackStatus, startSlackAuthorization } from "@/lib/api/slack";
+import { disconnectSlack, getSlackStatus, getSlackSyncStatus, startSlackAuthorization, startSlackSync } from "@/lib/api/slack";
 import { isSlackAuthorizationUrl, parseSlackCallback, describeSlackFailure } from "@/lib/slack";
 import { setAccessToken } from "@/lib/auth/session";
 import { createFakeBackend, uuid, workspace } from "./fake-backend";
@@ -33,6 +33,37 @@ describe("Slack API client", () => {
     expect(await getSlackStatus(uuid(1))).toMatchObject({ connected: true, team_name: "Acme" });
     expect(await disconnectSlack(uuid(50))).toEqual({ disconnected: true, token_revoked: true });
     expect(await getSlackStatus(uuid(1))).toMatchObject({ connected: false });
+  });
+});
+
+describe("Slack sync API client", () => {
+  const connect = (backend: ReturnType<typeof createFakeBackend>) => {
+    backend.state.slack[uuid(1)] = {
+      connector_id: uuid(50), team_id: "T1", team_name: "Acme", scopes: ["channels:read"], connected_at: "2026-12-01T10:00:00+00:00",
+    };
+  };
+
+  it("starts a run with the Bearer token and only a workspace id, then reads its status", async () => {
+    setAccessToken("token-ada");
+    const backend = createFakeBackend(seed());
+    connect(backend);
+    backend.state.slackSelected[uuid(1)] = ["C001"];
+    const run = await startSlackSync(uuid(1));
+    expect(run).toMatchObject({ status: "queued", active: true });
+    const [call] = backend.callsTo("POST", "/api/v1/connectors/slack/sync");
+    expect(call.authorization).toBe("Bearer token-ada");
+    expect(call.body).toEqual({ workspace_id: uuid(1) });
+    expect(await getSlackSyncStatus(uuid(1))).toMatchObject({ run: { id: run.id }, selected_channel_count: 1 });
+  });
+
+  it("refuses a second concurrent run and another user's workspace", async () => {
+    setAccessToken("token-ada");
+    const backend = createFakeBackend(seed());
+    connect(backend);
+    await startSlackSync(uuid(1));
+    await expect(startSlackSync(uuid(1))).rejects.toMatchObject({ status: 409, code: "SLACK_SYNC_ALREADY_RUNNING" });
+    await expect(startSlackSync(uuid(2))).rejects.toMatchObject({ status: 404 });
+    await expect(getSlackSyncStatus(uuid(2))).rejects.toMatchObject({ status: 404 });
   });
 });
 

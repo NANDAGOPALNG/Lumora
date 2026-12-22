@@ -23,6 +23,37 @@ export const slackChannelsKey = (userId: string | null, workspaceId: string): Qu
   "channels",
 ];
 
+export const slackSyncKey = (userId: string | null, workspaceId: string): QueryKey => [
+  "slack",
+  userId ?? "anonymous",
+  workspaceId,
+  "sync",
+];
+
+const SYNC_POLL_MS = 2000;
+
+/** Latest import run. Polls only while a run is queued or running. */
+export function useSlackSyncStatus(workspaceId: string | null, enabled: boolean) {
+  const { userId, signedIn } = useSession();
+  return useQuery({
+    queryKey: slackSyncKey(userId, workspaceId ?? ""),
+    queryFn: ({ signal }) => slackApi.getSlackSyncStatus(workspaceId!, signal),
+    enabled: enabled && signedIn && workspaceId !== null,
+    refetchInterval: (query) => (query.state.data?.run?.active ? SYNC_POLL_MS : false),
+  });
+}
+
+export function useStartSlackSync() {
+  const client = useQueryClient();
+  const { userId } = useSession();
+  return useMutation({
+    mutationFn: (workspaceId: string) => slackApi.startSlackSync(workspaceId),
+    onSettled: (_run, _error, workspaceId) => {
+      void client.invalidateQueries({ queryKey: slackSyncKey(userId, workspaceId) });
+    },
+  });
+}
+
 export function useSlackStatus(workspaceId: string | null) {
   const { userId, signedIn } = useSession();
   return useQuery({
@@ -54,7 +85,9 @@ export function useDisconnectSlack() {
         missing_scopes: [],
         private_channels_available: false,
         selected_channel_count: 0,
+        missing_history_scopes: [],
       });
+      client.removeQueries({ queryKey: slackSyncKey(userId, workspaceId) });
       void client.invalidateQueries({ queryKey: slackStatusKey(userId, workspaceId) });
       void client.invalidateQueries({ queryKey: ["connectors", userId ?? "anonymous", workspaceId] });
     },
@@ -86,6 +119,7 @@ export function useSaveSlackChannels() {
     onSuccess: (_result, { workspaceId }) => {
       // The status carries the saved count the card shows.
       void client.invalidateQueries({ queryKey: slackStatusKey(userId, workspaceId), exact: true });
+      void client.invalidateQueries({ queryKey: slackSyncKey(userId, workspaceId) });
     },
   });
 }

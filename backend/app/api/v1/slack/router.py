@@ -4,6 +4,8 @@ and channel discovery / selection (Stage 7B).
 * POST   /api/v1/connectors/slack/authorize      - authenticated; returns the Slack URL
 * GET    /api/v1/connectors/slack/callback       - browser redirect from Slack (see note)
 * GET    /api/v1/connectors/slack/status         - authenticated; safe metadata only
+* POST   /api/v1/connectors/slack/sync            - authenticated; queue a message import (7C)
+* GET    /api/v1/connectors/slack/sync/status?workspace_id= - authenticated; latest run + counts
 * DELETE /api/v1/connectors/slack/{connector_id} - authenticated; revoke + delete credentials
 * GET    /api/v1/connectors/slack/channels?workspace_id= - authenticated; discoverable channels
 * PUT    /api/v1/connectors/slack/channels/selection     - authenticated; save the selection
@@ -19,7 +21,7 @@ from typing import Optional
 from urllib.parse import urlencode
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,7 +29,25 @@ from app.auth.dependencies import get_current_user
 from app.config.settings import Settings
 from app.database.session import get_db
 from app.models.user import User
+from app.api.v1.document.router import get_vector_store
+from app.repositories.chunk_repository import ChunkRepository
+from app.repositories.document_repository import DocumentRepository
+from app.repositories.workspace_repository import WorkspaceRepository
+from app.services.document_service import DocumentService
+from app.services.slack_sync_runner import run_sync_in_background
+from app.services.slack_sync_service import (
+    SlackCleanupFailedError,
+    SlackContentCleanup,
+    SlackNoChannelsSelectedError,
+    SlackSyncAlreadyRunningError,
+    SlackSyncService,
+    SlackSyncTokenError,
+)
 from app.schemas.slack import (
+    SlackSyncRequest,
+    SlackSyncRunResponse,
+    SlackSyncStatusResponse,
+    sync_run_to_response,
     SlackAuthorizeRequest,
     SlackAuthorizeResponse,
     SlackChannelOut,
@@ -49,6 +69,7 @@ from app.services.slack_channel_service import (
     SlackUnavailableError,
     granted_scopes,
     missing_discovery_scopes,
+    missing_history_scopes,
 )
 from app.services.slack_oauth_service import (
     CallbackOutcome,
@@ -63,16 +84,36 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/connectors/slack", tags=["slack"])
 
 
+def _content_cleanup(session: AsyncSession, vector_store) -> SlackContentCleanup:
+    """Cleanup goes through the regular DocumentService (rows, stored objects, vectors)."""
+    return SlackContentCleanup(
+        DocumentService(
+            DocumentRepository(session),
+            WorkspaceRepository(session),
+            ChunkRepository(session),
+            vector_store,
+        )
+    )
+
+
 def get_slack_service(
     session: AsyncSession = Depends(get_db, scope="function"),
+    vector_store=Depends(get_vector_store),
 ) -> SlackOAuthService:
-    return SlackOAuthService(session)
+    return SlackOAuthService(session, content_cleanup=_content_cleanup(session, vector_store))
 
 
 def get_slack_channel_service(
     session: AsyncSession = Depends(get_db, scope="function"),
+    vector_store=Depends(get_vector_store),
 ) -> SlackChannelService:
-    return SlackChannelService(session)
+    return SlackChannelService(session, content_cleanup=_content_cleanup(session, vector_store))
+
+
+def get_slack_sync_service(
+    session: AsyncSession = Depends(get_db, scope="function"),
+) -> SlackSyncService:
+    return SlackSyncService(session)
 
 
 def _not_configured() -> HTTPException:
@@ -159,6 +200,9 @@ async def slack_status(
             installation.scopes, Settings.get_instance().slack_bot_scopes
         ),
         private_channels_available="groups:read" in granted,
+        missing_history_scopes=missing_history_scopes(
+            installation.scopes, Settings.get_instance().slack_bot_scopes
+        ),
         selected_channel_count=await channels.selected_count(installation.id),
     )
 
@@ -281,10 +325,88 @@ async def save_slack_channel_selection(
     service: SlackChannelService = Depends(get_slack_channel_service),
 ) -> SlackSelectionResponse:
     try:
-        rows = await service.save_selection(current_user.id, payload.workspace_id, payload.channel_ids)
+        saved = await service.save_selection(current_user.id, payload.workspace_id, payload.channel_ids)
     except _CHANNEL_ERRORS as exc:
         raise _channel_error(exc)
-    return SlackSelectionResponse(selected=[_selected_out(r) for r in rows], count=len(rows))
+    return SlackSelectionResponse(
+        selected=[_selected_out(r) for r in saved.rows],
+        count=len(saved.rows),
+        removed_documents=saved.removed_documents,
+        cleanup_pending=saved.cleanup_pending,
+    )
+
+
+def _sync_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, SlackWorkspaceNotFoundError):
+        return _workspace_not_found()
+    if isinstance(exc, SlackConnectionNotFoundError):
+        return HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "SLACK_NOT_CONNECTED", "message": "Slack is not connected for this workspace"},
+        )
+    if isinstance(exc, SlackSyncAlreadyRunningError):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "SLACK_SYNC_ALREADY_RUNNING", "message": "An import is already running."},
+        )
+    if isinstance(exc, SlackNoChannelsSelectedError):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "NO_CHANNELS_SELECTED", "message": "Select at least one channel to import."},
+        )
+    if isinstance(exc, SlackSyncTokenError):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "SLACK_TOKEN_INVALID",
+                "message": "Slack access is unusable. Reconnect Slack to continue.",
+            },
+        )
+    return _not_configured()
+
+
+_SYNC_ERRORS = (
+    SlackWorkspaceNotFoundError,
+    SlackConnectionNotFoundError,
+    SlackSyncAlreadyRunningError,
+    SlackNoChannelsSelectedError,
+    SlackSyncTokenError,
+    SlackNotConfiguredError,
+)
+
+
+@router.post("/sync", response_model=SlackSyncRunResponse, status_code=status.HTTP_202_ACCEPTED)
+async def start_slack_sync(
+    payload: SlackSyncRequest,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+    service: SlackSyncService = Depends(get_slack_sync_service),
+) -> SlackSyncRunResponse:
+    """Queue an import of the selected channels. The workspace is resolved to
+    the caller's own installation server-side; no token or connector id is accepted."""
+    try:
+        run = await service.start(current_user.id, payload.workspace_id)
+    except _SYNC_ERRORS as exc:
+        raise _sync_error(exc)
+    background_tasks.add_task(run_sync_in_background, run.id)
+    return sync_run_to_response(run)
+
+
+@router.get("/sync/status", response_model=SlackSyncStatusResponse)
+async def slack_sync_status(
+    workspace_id: UUID,
+    current_user: User = Depends(get_current_user),
+    service: SlackSyncService = Depends(get_slack_sync_service),
+) -> SlackSyncStatusResponse:
+    try:
+        result = await service.status(current_user.id, workspace_id)
+    except _SYNC_ERRORS as exc:
+        raise _sync_error(exc)
+    return SlackSyncStatusResponse(
+        run=sync_run_to_response(result.run) if result.run is not None else None,
+        documents_imported=result.documents_imported,
+        selected_channel_count=result.selected_channel_count,
+    )
 
 
 @router.delete("/{connector_id}", response_model=SlackDisconnectResponse)
@@ -299,5 +421,13 @@ async def disconnect_slack(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "CONNECTOR_NOT_FOUND", "message": "Connector not found"},
+        )
+    except SlackCleanupFailedError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "SLACK_CLEANUP_FAILED",
+                "message": "Imported Slack content could not be fully removed. Nothing was disconnected; try again.",
+            },
         )
     return SlackDisconnectResponse(disconnected=True, token_revoked=result.token_revoked)

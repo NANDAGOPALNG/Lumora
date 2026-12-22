@@ -400,7 +400,7 @@ def test_an_empty_list_clears_the_selection_without_contacting_slack(harness, sl
     slack.list_responses.append(_Resp({"ok": False, "error": "token_revoked"}))  # would fail if called
     calls = len(slack.calls)
     r = put_selection(harness, headers, wid, [])
-    assert r.status_code == 200 and r.json() == {"selected": [], "count": 0}
+    assert r.status_code == 200 and r.json() == {"selected": [], "count": 0, "removed_documents": 0, "cleanup_pending": False}
     assert len(slack.calls) == calls and selection_rows(harness) == []
 
 
@@ -578,6 +578,6 @@ def test_no_credentials_in_responses_database_selection_rows_or_logs(harness, sl
     assert BOT_TOKEN not in _db_text_dump(harness)
 
 
-def test_default_scopes_add_groups_read_but_no_extra_history_scopes():
+def test_default_scopes_cover_discovery_and_history_for_public_and_private_channels():
     scopes = Settings(_env_file=None).slack_bot_scopes.split(",")
-    assert scopes == ["channels:read", "groups:read", "channels:history"]
+    assert scopes == ["channels:read", "groups:read", "channels:history", "groups:history"]

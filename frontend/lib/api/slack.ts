@@ -4,6 +4,8 @@ import type {
   SlackSelectionResponse,
   SlackDisconnectResponse,
   SlackStatusResponse,
+  SlackSyncRun,
+  SlackSyncStatusResponse,
 } from "@/types/api";
 import { apiFetch } from "@/lib/api/client";
 
@@ -43,5 +45,19 @@ export function saveSlackChannelSelection(
   return apiFetch<SlackSelectionResponse>(`${BASE}/channels/selection`, {
     method: "PUT",
     body: { workspace_id: workspaceId, channel_ids: channelIds },
+  });
+}
+
+/**
+ * Queues an import of the saved channel selection. Only the Lumora workspace id is sent: the server
+ * resolves the Slack connection itself and never accepts a token, connector or channel list here.
+ */
+export function startSlackSync(workspaceId: string): Promise<SlackSyncRun> {
+  return apiFetch<SlackSyncRun>(`${BASE}/sync`, { method: "POST", body: { workspace_id: workspaceId } });
+}
+
+export function getSlackSyncStatus(workspaceId: string, signal?: AbortSignal): Promise<SlackSyncStatusResponse> {
+  return apiFetch<SlackSyncStatusResponse>(`${BASE}/sync/status?workspace_id=${encodeURIComponent(workspaceId)}`, {
+    signal,
   });
 }
